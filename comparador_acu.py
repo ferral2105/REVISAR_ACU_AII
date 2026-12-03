@@ -371,12 +371,9 @@ def comparar_acu_proyecto(
                     "CUADRILLA_OFICIAL": r_of["CUADRILLA"],
                     "CANTIDAD_OFICIAL": r_of["CANTIDAD"],
                     "RECURSO_PROPONENTE": r_pr["nombre"],
-                    "TIPO_PROPONENTE": r_pr.get("tipo", r_of["TIPO"]),
                     "UNIDAD_PROPONENTE": r_pr.get("unidad", ""),
                     "CUADRILLA_PROPONENTE": r_pr.get("cuadrilla"),
                     "CANTIDAD_PROPONENTE": r_pr.get("cantidad"),
-                    "PARCIAL_PROPONENTE": r_pr.get("parcial"),
-                    "OBSERVACION_DETALLE": "Conforme" if not diffs_rec else f"Observado ({', '.join(diffs_rec)})",
                     "ESTADO_RECURSO": "CONFORME" if not diffs_rec else f"OBSERVADO ({', '.join(diffs_rec)})",
                 }
             )
@@ -457,8 +454,6 @@ def comparar_acu_proyecto(
                 "NOMBRE_PROPONENTE": nom_p,
                 "UNIDAD_PROPONENTE": u_p,
                 "RENDIMIENTO_PROPONENTE": rend_p,
-                "UNIDAD_RENDIMIENTO_PROPONENTE": p_prop.get("unidad_rendimiento", ""),
-                "COSTO_UNITARIO_PROPONENTE": p_prop.get("costo_unitario"),
                 "ESTADO": estado_p,
                 "ID_PARTIDA_OFICIAL": p_of["ID_PARTIDA"],
                 "CODIGO_OFICIAL": p_of["CODIGO"],
@@ -479,4 +474,3 @@ def comparar_acu_proyecto(
         "observaciones": observaciones,
         "comparativo_recursos": comparativo_recursos,
     }
-

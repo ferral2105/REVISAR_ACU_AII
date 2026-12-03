@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+
+# Streamlit secrets / local config
+.streamlit/secrets.toml
+
+# Outputs generados y expedientes de prueba
+outputs/*.xlsx
+outputs/*.xls
+!outputs/.gitkeep
+
+# Archivos temporales y del sistema
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+.env
