@@ -33,21 +33,71 @@ def obtener_info_base() -> dict:
     }
 
 
-def _mostrar_diagnostico_lectura(diagnostico_hojas: list[dict], advertencias: list[str]) -> None:
+def _mostrar_diagnostico_lectura(
+    diagnostico_hojas: list[dict],
+    advertencias: list[str],
+    patrones_buscados: list[str] | None = None,
+    descartes_partidas: list[str] | None = None,
+) -> None:
     for adv in advertencias:
         st.error(adv)
 
     with st.expander("🔍 Diagnóstico detallado de hojas examinadas", expanded=True):
+        if patrones_buscados:
+            st.markdown("**Patrones buscados por el lector:**")
+            for p in patrones_buscados:
+                st.write(f"- {p}")
+
+        if descartes_partidas:
+            st.markdown("**Posibles partidas descartadas y motivo:**")
+            for d in descartes_partidas:
+                st.warning(d)
+
         for hoja_info in diagnostico_hojas:
+            st.divider()
             st.markdown(
-                f"**Hoja:** `{hoja_info['hoja']}` — "
-                f"Filas totales: `{hoja_info['filas_totales']}` | "
-                f"Filas con datos: `{hoja_info['filas_con_datos']}` | "
-                f"Celdas combinadas: `{hoja_info['celdas_combinadas']}`"
+                f"### Hoja: `{hoja_info['hoja']}`\n"
+                f"- **Filas totales:** `{hoja_info['filas_totales']}` | "
+                f"**Columnas totales:** `{hoja_info.get('columnas_totales', 0)}` | "
+                f"**Filas con datos:** `{hoja_info['filas_con_datos']}`\n"
+                f"- **Celdas combinadas:** `{hoja_info['celdas_combinadas']}` "
+                f"{('(' + ', '.join(hoja_info.get('detalle_combinadas', [])[:10]) + ')') if hoja_info.get('detalle_combinadas') else ''}\n"
+                f"- **Filas ocultas:** `{hoja_info.get('filas_ocultas', [])}` | "
+                f"**Columnas ocultas:** `{hoja_info.get('columnas_ocultas', [])}`"
             )
-            muestra = hoja_info.get("muestra_filas", [])
-            if muestra:
-                st.code("\n".join(muestra), language="text")
+
+            col_d1, col_d2 = st.columns(2)
+            with col_d1:
+                st.markdown("**Coordenadas de posibles códigos / partidas:**")
+                st.code(
+                    "\n".join(hoja_info.get("coords_codigos", [])) or "(Ninguno detectado)",
+                    language="text",
+                )
+                st.markdown("**Coordenadas de posibles unidades:**")
+                st.code(
+                    "\n".join(hoja_info.get("coords_unidad", [])) or "(Ninguna detectada)",
+                    language="text",
+                )
+            with col_d2:
+                st.markdown("**Coordenadas de posibles rendimientos:**")
+                st.code(
+                    "\n".join(hoja_info.get("coords_rendimiento", [])) or "(Ninguno detectado)",
+                    language="text",
+                )
+                st.markdown("**Posibles encabezados de recursos:**")
+                st.code(
+                    "\n".join(hoja_info.get("posibles_headers_recursos", [])) or "(Ninguno detectado)",
+                    language="text",
+                )
+
+            if hoja_info.get("formulas_muestra"):
+                st.markdown("**Fórmulas detectadas (primeras 50 filas):**")
+                st.code("\n".join(hoja_info["formulas_muestra"]), language="text")
+
+            primeras = hoja_info.get("primeras_50_filas", [])
+            st.markdown("**Contenido de las primeras 50 filas (con coordenadas):**")
+            if primeras:
+                st.code("\n".join(primeras), language="text")
             else:
                 st.caption("Hoja vacía o sin texto legible.")
 
@@ -141,6 +191,8 @@ def main() -> None:
             _mostrar_diagnostico_lectura(
                 lectura_previa.get("diagnostico_hojas", []),
                 lectura_previa.get("advertencias", []),
+                patrones_buscados=lectura_previa.get("patrones_buscados", []),
+                descartes_partidas=lectura_previa.get("descartes_partidas", []),
             )
             st.warning(
                 "No es posible ejecutar la comparación mientras no se identifiquen partidas en el archivo."

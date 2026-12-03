@@ -72,6 +72,8 @@ def ejecutar_revision(
             "config_aplicada": base_oficial["config"],
             "advertencias": lectura["advertencias"],
             "diagnostico_hojas": lectura["diagnostico_hojas"],
+            "patrones_buscados": lectura.get("patrones_buscados", []),
+            "descartes_partidas": lectura.get("descartes_partidas", []),
             "vista_previa": [],
             "reporte_bytes": None,
             "ruta_reporte": None,
