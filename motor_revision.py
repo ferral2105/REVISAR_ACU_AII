@@ -51,6 +51,32 @@ def ejecutar_revision(
         config=base_oficial["config"],
     )
 
+    if not lectura["partidas"]:
+        duracion = round(time.perf_counter() - inicio, 3)
+        return {
+            "lectura_exitosa": False,
+            "resumen": {
+                "archivo_proponente": nombre_eval,
+                "formato_detectado": lectura["formato_detectado"],
+                "hojas_leidas": lectura["hojas_leidas"],
+                "fecha_revision": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "tiempo_procesamiento_seg": duracion,
+                "version_base": base_oficial["config"].get("VERSION_BASE", "2.1"),
+                "total_partidas_base": base_oficial["total_partidas"],
+                "total_recursos_base": base_oficial["total_recursos"],
+                "total_partidas_evaluadas": 0,
+            },
+            "resultados_partidas": [],
+            "observaciones": [],
+            "comparativo_recursos": [],
+            "config_aplicada": base_oficial["config"],
+            "advertencias": lectura["advertencias"],
+            "diagnostico_hojas": lectura["diagnostico_hojas"],
+            "vista_previa": [],
+            "reporte_bytes": None,
+            "ruta_reporte": None,
+        }
+
     comparacion = comparar_acu_proyecto(
         partidas_proponente=lectura["partidas"],
         base_oficial=base_oficial,
@@ -93,12 +119,15 @@ def ejecutar_revision(
     }
 
     resultado: dict[str, Any] = {
+        "lectura_exitosa": True,
         "resumen": resumen,
         "resultados_partidas": resultados_partidas,
         "observaciones": observaciones,
         "comparativo_recursos": comparativo_recursos,
         "config_aplicada": base_oficial["config"],
         "advertencias": lectura["advertencias"],
+        "diagnostico_hojas": lectura["diagnostico_hojas"],
+        "vista_previa": lectura["vista_previa"],
     }
 
     ruta_reporte: Path | None = None
@@ -111,3 +140,4 @@ def ejecutar_revision(
     resultado["ruta_reporte"] = str(ruta_reporte) if ruta_reporte else None
 
     return resultado
+

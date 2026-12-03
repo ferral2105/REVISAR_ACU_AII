@@ -8,7 +8,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from lector_excel import cargar_base_oficial
+from lector_excel import cargar_base_oficial, leer_acu_proponente
 from motor_revision import ejecutar_revision
 
 
@@ -31,6 +31,25 @@ def obtener_info_base() -> dict:
         "total_relaciones": base["total_relaciones"],
         "config": base["config"],
     }
+
+
+def _mostrar_diagnostico_lectura(diagnostico_hojas: list[dict], advertencias: list[str]) -> None:
+    for adv in advertencias:
+        st.error(adv)
+
+    with st.expander("🔍 Diagnóstico detallado de hojas examinadas", expanded=True):
+        for hoja_info in diagnostico_hojas:
+            st.markdown(
+                f"**Hoja:** `{hoja_info['hoja']}` — "
+                f"Filas totales: `{hoja_info['filas_totales']}` | "
+                f"Filas con datos: `{hoja_info['filas_con_datos']}` | "
+                f"Celdas combinadas: `{hoja_info['celdas_combinadas']}`"
+            )
+            muestra = hoja_info.get("muestra_filas", [])
+            if muestra:
+                st.code("\n".join(muestra), language="text")
+            else:
+                st.caption("Hoja vacía o sin texto legible.")
 
 
 def main() -> None:
@@ -87,39 +106,86 @@ def main() -> None:
         help="Admite reportes ACU en formato S10/Llamkasun Perú o tablas estructuradas.",
     )
 
+    lectura_previa = None
     if archivo_subido is not None:
-        col_info, col_btn = st.columns([3, 1])
-        with col_info:
-            st.write(f"**Archivo seleccionado:** `{archivo_subido.name}` ({archivo_subido.size / 1024:.1f} KB)")
-        with col_btn:
-            ejecutar_btn = st.button("🔍 Ejecutar Revisión", type="primary", use_container_width=True)
-
-        if ejecutar_btn:
-            with st.spinner("Analizando partidas y comparando recursos contra la Base Oficial AII..."):
+        contenido = archivo_subido.getvalue()
+        clave_archivo = f"{archivo_subido.name}:{len(contenido)}"
+        if st.session_state.get("clave_archivo_leido") != clave_archivo:
+            st.session_state.pop("resultado_acu", None)
+            with st.spinner("Leyendo estructura del archivo Excel..."):
                 try:
-                    contenido = archivo_subido.getvalue()
-                    resultado = ejecutar_revision(
-                        archivo_proponente=contenido,
+                    lectura_previa = leer_acu_proponente(
+                        contenido,
                         nombre_archivo=archivo_subido.name,
-                        guardar_en_outputs=False,
+                        config=info_base["config"],
                     )
-                    st.session_state["resultado_acu"] = resultado
-                    st.session_state["archivo_evaluado"] = archivo_subido.name
+                    st.session_state["lectura_previa"] = lectura_previa
+                    st.session_state["clave_archivo_leido"] = clave_archivo
                 except Exception as exc:
-                    st.error(f"Error al procesar el archivo: {exc}")
+                    st.error(f"Error al leer el archivo Excel: {exc}")
                     st.stop()
+        else:
+            lectura_previa = st.session_state.get("lectura_previa")
+
+        st.write(
+            f"**Archivo seleccionado:** `{archivo_subido.name}` ({archivo_subido.size / 1024:.1f} KB)"
+        )
+
+    if lectura_previa is not None:
+        st.divider()
+        st.subheader("2. Validación de Lectura (Vista Previa)")
+        partidas_detectadas = lectura_previa["partidas"]
+        total_rec_detectados = sum(len(p.get("recursos", [])) for p in partidas_detectadas)
+
+        if not partidas_detectadas:
+            _mostrar_diagnostico_lectura(
+                lectura_previa.get("diagnostico_hojas", []),
+                lectura_previa.get("advertencias", []),
+            )
+            st.warning(
+                "No es posible ejecutar la comparación mientras no se identifiquen partidas en el archivo."
+            )
+        else:
+            col_m1, col_m2, col_m3, col_btn = st.columns([1, 1, 1.4, 1.3])
+            col_m1.metric("Partidas Detectadas", len(partidas_detectadas))
+            col_m2.metric("Recursos Extraídos", total_rec_detectados)
+            col_m3.metric("Formato Detectado", lectura_previa["formato_detectado"])
+            with col_btn:
+                st.write("")
+                ejecutar_btn = st.button(
+                    "🔍 Ejecutar Revisión", type="primary", use_container_width=True
+                )
+
+            with st.expander("👁️ Vista previa de las primeras partidas identificadas", expanded=True):
+                df_prev = pd.DataFrame(lectura_previa.get("vista_previa", []))
+                st.dataframe(df_prev, use_container_width=True, hide_index=True)
+
+            if ejecutar_btn:
+                with st.spinner("Comparando partidas y recursos contra la Base Oficial AII..."):
+                    try:
+                        resultado = ejecutar_revision(
+                            archivo_proponente=archivo_subido.getvalue(),
+                            nombre_archivo=archivo_subido.name,
+                            guardar_en_outputs=False,
+                        )
+                        st.session_state["resultado_acu"] = resultado
+                    except Exception as exc:
+                        st.error(f"Error al procesar el archivo: {exc}")
+                        st.stop()
 
     resultado = st.session_state.get("resultado_acu")
     if resultado is not None:
+        if not resultado.get("lectura_exitosa", False):
+            st.error("La revisión no pudo completarse porque no se identificaron partidas ACU.")
+            _mostrar_diagnostico_lectura(
+                resultado.get("diagnostico_hojas", []),
+                resultado.get("advertencias", []),
+            )
+            st.stop()
+
         resumen = resultado["resumen"]
-        advertencias = resultado.get("advertencias", [])
-
-        if advertencias:
-            for adv in advertencias:
-                st.warning(adv)
-
         st.divider()
-        st.subheader("2. Resultados de la Revisión")
+        st.subheader("3. Resultados de la Revisión")
 
         c1, c2, c3, c4, c5, c6 = st.columns(6)
         c1.metric("Partidas Evaluadas", resumen["total_partidas_evaluadas"])
@@ -148,20 +214,19 @@ def main() -> None:
 
         with tab_part:
             df_part = pd.DataFrame(resultado["resultados_partidas"])
-            if df_part.empty:
-                st.info("No se identificaron partidas en el archivo cargado.")
-            else:
-                estados = ["Todos"] + sorted(df_part["ESTADO"].unique().tolist())
-                filtro_est = st.selectbox("Filtrar por estado:", estados, key="filtro_estado_part")
-                df_mostrar = (
-                    df_part if filtro_est == "Todos" else df_part[df_part["ESTADO"] == filtro_est]
-                )
-                st.dataframe(df_mostrar, use_container_width=True, hide_index=True)
+            estados = ["Todos"] + sorted(df_part["ESTADO"].unique().tolist())
+            filtro_est = st.selectbox("Filtrar por estado:", estados, key="filtro_estado_part")
+            df_mostrar = (
+                df_part if filtro_est == "Todos" else df_part[df_part["ESTADO"] == filtro_est]
+            )
+            st.dataframe(df_mostrar, use_container_width=True, hide_index=True)
 
         with tab_obs:
             df_obs = pd.DataFrame(resultado["observaciones"])
             if df_obs.empty:
-                st.success("No se detectaron observaciones técnicas. Todas las partidas evaluadas son conformes.")
+                st.success(
+                    "No se detectaron observaciones técnicas. Todas las partidas evaluadas son conformes."
+                )
             else:
                 col_f1, col_f2 = st.columns(2)
                 with col_f1:
@@ -188,9 +253,13 @@ def main() -> None:
                     partidas_lista = ["Todas"] + sorted(
                         df_comp["NOMBRE_PARTIDA"].unique().tolist()
                     )
-                    f_part_rec = st.selectbox("Filtrar por partida:", partidas_lista, key="filtro_part_rec")
+                    f_part_rec = st.selectbox(
+                        "Filtrar por partida:", partidas_lista, key="filtro_part_rec"
+                    )
                 with col_r2:
-                    solo_obs_rec = st.checkbox("Mostrar solo recursos observados / faltantes / adicionales")
+                    solo_obs_rec = st.checkbox(
+                        "Mostrar solo recursos observados / faltantes / adicionales"
+                    )
 
                 df_comp_f = df_comp.copy()
                 if f_part_rec != "Todas":
