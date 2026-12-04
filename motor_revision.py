@@ -55,6 +55,7 @@ def ejecutar_revision(
         duracion = round(time.perf_counter() - inicio, 3)
         return {
             "lectura_exitosa": False,
+            "tipo_archivo": lectura.get("tipo_archivo", "NO_RECONOCIDO"),
             "resumen": {
                 "archivo_proponente": nombre_eval,
                 "formato_detectado": lectura["formato_detectado"],
@@ -122,6 +123,7 @@ def ejecutar_revision(
 
     resultado: dict[str, Any] = {
         "lectura_exitosa": True,
+        "tipo_archivo": lectura.get("tipo_archivo", "ACU_ORIGINAL"),
         "resumen": resumen,
         "resultados_partidas": resultados_partidas,
         "observaciones": observaciones,

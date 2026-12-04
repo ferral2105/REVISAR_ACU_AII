@@ -1,7 +1,7 @@
 """
 Módulo de lectura e identificación de Análisis de Costos Unitarios (ACU) para AII.
 Lee la Base Oficial (BASE_ACU_ESTRUCTURADA.xlsx) y los archivos Excel de ACU
-presentados por los Organismos Proponentes (formato S10, Llamkasun Perú, tabular o mixto).
+presentados por los Organismos Proponentes, incluyendo diagnóstico estructural profundo.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import Any, BinaryIO
 
 import openpyxl
 import pandas as pd
+from openpyxl.utils import get_column_letter
 
 
 HOJAS_BASE_REQUERIDAS = ("PARTIDAS", "RECURSOS", "DETALLE_ACU", "CONFIGURACION")
@@ -317,46 +318,89 @@ def cargar_base_oficial(ruta_base: str | Path | None = None) -> dict[str, Any]:
     }
 
 
-def _leer_hojas_como_matrices(
+def _leer_hojas_y_metadatos(
     archivo: str | Path | bytes | BinaryIO, nombre_archivo: str | None = None
-) -> tuple[dict[str, list[list[Any]]], dict[str, int]]:
+) -> tuple[dict[str, list[list[Any]]], dict[str, dict[str, Any]]]:
     """
-    Lee todas las hojas de un archivo .xlsx o .xls como matrices de valores.
-    En .xlsx usa read_only=False para evitar problemas con metadatos de dimensión
-    y contabiliza celdas combinadas para diagnóstico.
+    Lee todas las hojas de un archivo .xlsx o .xls como matrices de valores y
+    recopila metadatos completos: filas, columnas, celdas combinadas, filas/columnas
+    ocultas y fórmulas detectadas en las primeras 50 filas.
     """
     if isinstance(archivo, (str, Path)):
         ruta = Path(archivo)
         ext = ruta.suffix.lower()
-        contenido: Any = ruta
+        contenido_bytes = ruta.read_bytes()
     else:
         ext = Path(nombre_archivo or getattr(archivo, "name", "archivo.xlsx")).suffix.lower()
         if isinstance(archivo, bytes):
-            contenido = io.BytesIO(archivo)
+            contenido_bytes = archivo
         else:
             archivo.seek(0)
-            contenido = io.BytesIO(archivo.read())
+            contenido_bytes = archivo.read()
 
     hojas: dict[str, list[list[Any]]] = {}
-    combinadas: dict[str, int] = {}
+    metadatos: dict[str, dict[str, Any]] = {}
 
     if ext == ".xls":
-        xl = pd.ExcelFile(contenido, engine="xlrd")
+        xl = pd.ExcelFile(io.BytesIO(contenido_bytes), engine="xlrd")
         for sheet in xl.sheet_names:
             df = pd.read_excel(xl, sheet_name=sheet, header=None)
-            hojas[sheet] = df.where(pd.notna(df), None).values.tolist()
-            combinadas[sheet] = 0
-    else:
-        wb = openpyxl.load_workbook(contenido, data_only=True, read_only=False)
-        try:
-            for sheet in wb.sheetnames:
-                ws = wb[sheet]
-                combinadas[sheet] = len(ws.merged_cells.ranges)
-                hojas[sheet] = [list(row) for row in ws.iter_rows(values_only=True)]
-        finally:
-            wb.close()
+            matriz = df.where(pd.notna(df), None).values.tolist()
+            hojas[sheet] = matriz
+            metadatos[sheet] = {
+                "filas_totales": len(matriz),
+                "columnas_totales": max((len(r) for r in matriz), default=0),
+                "celdas_combinadas": [],
+                "filas_ocultas": [],
+                "columnas_ocultas": [],
+                "formulas_muestra": [],
+            }
+        return hojas, metadatos
 
-    return hojas, combinadas
+    wb_val = openpyxl.load_workbook(io.BytesIO(contenido_bytes), data_only=True, read_only=False)
+    wb_frm = openpyxl.load_workbook(io.BytesIO(contenido_bytes), data_only=False, read_only=False)
+    try:
+        for sheet in wb_val.sheetnames:
+            ws_val = wb_val[sheet]
+            ws_frm = wb_frm[sheet]
+            matriz = [list(row) for row in ws_val.iter_rows(values_only=True)]
+            hojas[sheet] = matriz
+
+            combinadas = [str(rng) for rng in ws_val.merged_cells.ranges]
+            filas_ocultas = [
+                r_idx for r_idx, dim in ws_val.row_dimensions.items() if getattr(dim, "hidden", False)
+            ]
+            cols_ocultas = [
+                col_key
+                for col_key, dim in ws_val.column_dimensions.items()
+                if getattr(dim, "hidden", False)
+            ]
+
+            formulas: list[str] = []
+            for r_idx, row_f in enumerate(ws_frm.iter_rows(max_row=50, values_only=True), start=1):
+                for c_idx, val_f in enumerate(row_f, start=1):
+                    if isinstance(val_f, str) and val_f.startswith("="):
+                        coord = f"{get_column_letter(c_idx)}{r_idx}"
+                        val_calc = (
+                            matriz[r_idx - 1][c_idx - 1]
+                            if r_idx - 1 < len(matriz) and c_idx - 1 < len(matriz[r_idx - 1])
+                            else None
+                        )
+                        formulas.append(f"{coord}: {val_f} -> {val_calc}")
+
+            metadatos[sheet] = {
+                "filas_totales": ws_val.max_row or len(matriz),
+                "columnas_totales": ws_val.max_column or max((len(r) for r in matriz), default=0),
+                "celdas_combinadas": combinadas,
+                "filas_ocultas": sorted(filas_ocultas),
+                "columnas_ocultas": sorted(cols_ocultas),
+                "formulas_muestra": formulas[:30],
+            }
+    finally:
+        wb_val.close()
+        wb_frm.close()
+
+    return hojas, metadatos
 
 
 def _intentar_leer_formato_estructurado(
@@ -429,7 +473,7 @@ def _intentar_leer_formato_estructurado(
 
     # Intentar detectar tabla plana en cualquier hoja
     for nombre_hoja, matriz in hojas.items():
-        for fila_idx, fila in enumerate(matriz[:30]):
+        for fila_idx, fila in enumerate(matriz[:35]):
             celdas = [_limpiar_token_header(c) for c in fila]
             tiene_partida = any(
                 c in ("PARTIDA", "NOMBRE_PARTIDA", "DESCRIPCION PARTIDA", "NOMBRE PARTIDA")
@@ -446,7 +490,7 @@ def _intentar_leer_formato_estructurado(
                 )
                 for c in celdas
             )
-            tiene_cantidad = any(c in ("CANTIDAD", "CANT", "COEFICIENTE") for c in celdas)
+            tiene_cantidad = any(c in ("CANTIDAD", "CANT", "COEFICIENTE", "APORTE") for c in celdas)
             if tiene_partida and tiene_recurso and tiene_cantidad:
                 col_map: dict[str, int] = {}
                 for i, c in enumerate(celdas):
@@ -482,7 +526,7 @@ def _intentar_leer_formato_estructurado(
                         col_map["recurso"] = i
                     elif "CUADRILLA" in c or c in ("CUAD", "CUADR"):
                         col_map["cuadrilla"] = i
-                    elif c in ("CANTIDAD", "CANT", "COEFICIENTE"):
+                    elif c in ("CANTIDAD", "CANT", "COEFICIENTE", "APORTE"):
                         col_map["cantidad"] = i
 
                 partidas_map: dict[tuple[str, str], dict[str, Any]] = {}
@@ -581,33 +625,13 @@ def _intentar_leer_formato_estructurado(
     return None
 
 
-_PATRON_CODIGO_PARTIDA = re.compile(r"^(?:[A-Z]{1,3}\.)?\d{1,3}(?:\.\d{1,3}){1,5}\.?$", re.IGNORECASE)
+_PATRON_CODIGO_PARTIDA = re.compile(
+    r"^(?:[A-Z]{1,4}[\.\-])?\d{1,3}(?:\.\d{1,3}){1,5}\.?$", re.IGNORECASE
+)
 _PATRON_PARTIDA_INLINE = re.compile(
-    r"^(?:PARTIDA\s*[:\-]?\s*)?((?:[A-Z]{1,3}\.)?\d{1,3}(?:\.\d{1,3}){1,5})\.?\s*[\-:]?\s+(.+)$",
+    r"^(?:PARTIDA\s*[:\-]?\s*)?((?:[A-Z]{1,4}[\.\-])?\d{1,3}(?:\.\d{1,3}){1,5})\.?\s*[\-:]?\s+(.+)$",
     re.IGNORECASE,
 )
-
-_NOMBRES_COL_DESCRIPCION = {
-    "DESCRIPCION",
-    "DESCRIPCION DEL RECURSO",
-    "DESCRIPCION DE RECURSO",
-    "DESCRIPCION DE INSUMO",
-    "DESCRIPCION DEL INSUMO",
-    "RECURSO",
-    "RECURSOS",
-    "INSUMO",
-    "INSUMOS",
-    "NOMBRE_RECURSO",
-    "NOMBRE DEL RECURSO",
-    "DETALLE",
-    "CONCEPTO",
-    "ESPECIFICACION",
-}
-_NOMBRES_COL_UNIDAD = {"UNIDAD", "UND", "UNID", "UM", "U.M", "MEDIDA"}
-_NOMBRES_COL_CANTIDAD = {"CANTIDAD", "CANT", "COEFICIENTE", "COEF"}
-_NOMBRES_COL_CUADRILLA = {"CUADRILLA", "CUAD", "CUADR"}
-_NOMBRES_COL_TIPO = {"TIPO", "TIPO_RECURSO", "CLASE", "GRUPO", "CATEGORIA"}
-_NOMBRES_COL_CODIGO = {"CODIGO", "COD", "INDICE", "ITEM"}
 
 _SECCIONES_TIPO = {
     "MANO DE OBRA",
@@ -630,25 +654,61 @@ _SECCIONES_TIPO = {
 def _detectar_columnas_tabla(celdas_str: list[str]) -> dict[str, int] | None:
     """Detecta si una fila corresponde al encabezado de la tabla de recursos."""
     tokens = [_limpiar_token_header(c) for c in celdas_str]
-    tiene_desc = any(t in _NOMBRES_COL_DESCRIPCION for t in tokens)
-    tiene_unid_o_cant = any(t in _NOMBRES_COL_UNIDAD or t in _NOMBRES_COL_CANTIDAD for t in tokens)
+
+    def es_col_desc(t: str) -> bool:
+        return any(
+            k in t
+            for k in (
+                "DESCRIP",
+                "RECURSO",
+                "INSUMO",
+                "ESPECIF",
+                "DENOM",
+                "CONCEPTO",
+                "DETALLE",
+                "NOMBRE",
+            )
+        )
+
+    def es_col_unid(t: str) -> bool:
+        return t in {"UNIDAD", "UND", "UNID", "UM", "U.M", "MEDIDA", "U", "UN"} or t.startswith("UNID")
+
+    def es_col_cant(t: str) -> bool:
+        return any(k in t for k in ("CANTIDAD", "COEF", "APORTE", "INCIDENCIA")) or t == "CANT"
+
+    def es_col_cuad(t: str) -> bool:
+        return "CUADRILLA" in t or t in {"CUAD", "CUADR"}
+
+    def es_col_tipo(t: str) -> bool:
+        return t in {"TIPO", "TIPO_RECURSO", "CLASE", "GRUPO", "CATEGORIA"}
+
+    def es_col_cod(t: str) -> bool:
+        return t in {"CODIGO", "COD", "INDICE", "ITEM"}
+
+    def es_col_parcial(t: str) -> bool:
+        return "PARCIAL" in t
+
+    tiene_desc = any(es_col_desc(t) for t in tokens)
+    tiene_unid_o_cant = any(es_col_unid(t) or es_col_cant(t) for t in tokens)
     if not (tiene_desc and tiene_unid_o_cant):
         return None
 
     cols: dict[str, int] = {}
     for i, t in enumerate(tokens):
-        if t in _NOMBRES_COL_DESCRIPCION and "nombre" not in cols:
+        if es_col_desc(t) and "nombre" not in cols:
             cols["nombre"] = i
-        elif t in _NOMBRES_COL_UNIDAD and "unidad" not in cols:
+        elif es_col_unid(t) and "unidad" not in cols:
             cols["unidad"] = i
-        elif t in _NOMBRES_COL_CUADRILLA and "cuadrilla" not in cols:
+        elif es_col_cuad(t) and "cuadrilla" not in cols:
             cols["cuadrilla"] = i
-        elif t in _NOMBRES_COL_CANTIDAD and "cantidad" not in cols:
+        elif es_col_cant(t) and "cantidad" not in cols:
             cols["cantidad"] = i
-        elif t in _NOMBRES_COL_TIPO and "tipo" not in cols:
+        elif es_col_tipo(t) and "tipo" not in cols:
             cols["tipo"] = i
-        elif t in _NOMBRES_COL_CODIGO and "codigo" not in cols:
+        elif es_col_cod(t) and "codigo" not in cols:
             cols["codigo"] = i
+        elif es_col_parcial(t) and "parcial" not in cols:
+            cols["parcial"] = i
     return cols if "nombre" in cols else None
 
 
@@ -663,7 +723,6 @@ def _detectar_inicio_partida(
     if not no_vacias:
         return None
 
-    # Evitar confundir una fila de encabezado de tabla o de metadatos (Unidad/Rendimiento) con una partida
     if _detectar_columnas_tabla(celdas_str) is not None:
         return None
 
@@ -671,8 +730,6 @@ def _detectar_inicio_partida(
     if any(k in texto_fila_norm for k in ("RENDIMIENTO", "COSTO UNITARIO", "SUBTOTAL", "TOTAL ")):
         return None
 
-    # Si la fila tiene valores en las columnas de unidad+cantidad de recurso y no empieza con código jerárquico,
-    # probablemente es una fila de recurso, no de partida.
     idx_cant = cols_tabla.get("cantidad")
     idx_unid = cols_tabla.get("unidad")
     tiene_datos_recurso = (
@@ -684,22 +741,26 @@ def _detectar_inicio_partida(
         and _a_float(celdas_str[idx_cant]) is not None
     )
 
-    for pos, (c_idx, val) in enumerate(no_vacias):
+    for pos, (_, val) in enumerate(no_vacias):
         val_norm = normalizar_texto(val)
 
-        # Caso 1: Empieza explícitamente con "PARTIDA" (ej. "Partida 01.01 NOMBRE" o "Partida:" | "01.01" | "NOMBRE")
-        if re.match(r"^PARTIDA(?:\s*[:\-]|\s+|$)", val_norm):
-            resto = re.sub(r"^PARTIDA\s*[:\-]?\s*", "", val, flags=re.IGNORECASE).strip()
+        # Caso 1: Empieza con "PARTIDA" o "ITEM"
+        if re.match(r"^(?:PARTIDA|ITEM)(?:\s*N°|\s*NRO\.?|\s*[:\-]|\s+|$)", val_norm):
+            resto = re.sub(
+                r"^(?:PARTIDA|ITEM)(?:\s*N°|\s*NRO\.?)?\s*[:\-]?\s*", "", val, flags=re.IGNORECASE
+            ).strip()
             if resto:
                 m_inl = _PATRON_PARTIDA_INLINE.match(resto)
                 if m_inl:
                     return m_inl.group(1).rstrip("."), m_inl.group(2).strip()
                 siguientes = [x for _, x in no_vacias[pos + 1 :]]
-                if _PATRON_CODIGO_PARTIDA.match(resto) and siguientes:
+                if (_PATRON_CODIGO_PARTIDA.match(resto) or re.match(r"^\d{1,3}$", resto)) and siguientes:
                     return resto.rstrip("."), siguientes[0]
                 return "", resto
             siguientes = [x for _, x in no_vacias[pos + 1 :]]
-            if len(siguientes) >= 2 and _PATRON_CODIGO_PARTIDA.match(siguientes[0]):
+            if len(siguientes) >= 2 and (
+                _PATRON_CODIGO_PARTIDA.match(siguientes[0]) or re.match(r"^\d{1,3}$", siguientes[0])
+            ):
                 return siguientes[0].rstrip("."), siguientes[1]
             if len(siguientes) >= 1:
                 m2 = _PATRON_PARTIDA_INLINE.match(siguientes[0])
@@ -712,11 +773,10 @@ def _detectar_inicio_partida(
             siguientes = [x for _, x in no_vacias[pos + 1 :]]
             if siguientes:
                 cand_nom = siguientes[0]
-                # Verificar que el nombre tenga letras y no sea un número o unidad corta
                 if re.search(r"[A-Za-zÁÉÍÓÚÑáéíóúñ]{3,}", cand_nom) and len(cand_nom) >= 4:
                     return val.rstrip("."), cand_nom
 
-        # Caso 3: Celda combinada "01.01.01 LIMPIEZA MANUAL DE TERRENO" sin la palabra "Partida"
+        # Caso 3: Celda combinada "01.01.01 LIMPIEZA MANUAL DE TERRENO" sin palabra "Partida"
         if not tiene_datos_recurso:
             m_inl = _PATRON_PARTIDA_INLINE.match(val)
             if m_inl:
@@ -734,11 +794,54 @@ def _detectar_inicio_partida(
 
 def _extraer_rendimiento_y_unidad(celdas_str: list[str], partida_actual: dict[str, Any]) -> bool:
     """
-    Extrae rendimiento y unidad de la partida evitando confundir el '2' de 'm2/DIA'.
+    Extrae rendimiento, unidad y C.U. directo (solo informativo) de la partida,
+    incluyendo filas S10 tipo: 'm2/DIA | 20 | EQ. | 20 | Costo unitario directo por : m2 | 108.4351'.
     Retorna True si la fila corresponde a metadatos de rendimiento/unidad.
     """
     texto_norm = normalizar_texto(" ".join(c for c in celdas_str if c))
     es_metadato = False
+
+    # Caso S10: celda con "<unidad>/DIA" (ej. "m2/DIA", "und/DIA", "mes/DIA")
+    for c_idx, val in enumerate(celdas_str):
+        if not val:
+            continue
+        m_ud = re.match(r"^([a-zA-Z0-9²³%/]+)\s*/\s*D[IÍ]A$", val.strip(), re.IGNORECASE)
+        if m_ud:
+            es_metadato = True
+            u_raw = m_ud.group(1).strip()
+            partida_actual["unidad_rendimiento"] = f"{u_raw}/DIA"
+            if not partida_actual["unidad"]:
+                partida_actual["unidad"] = u_raw
+                partida_actual["unidad_norm"] = normalizar_unidad(u_raw)
+            for nxt in celdas_str[c_idx + 1 :]:
+                if nxt:
+                    num = _a_float(nxt)
+                    if num is not None and partida_actual["rendimiento"] is None:
+                        partida_actual["rendimiento"] = num
+                    break
+            break
+
+    # Caso "Costo unitario directo por : m2" | 108.4351
+    for c_idx, val in enumerate(celdas_str):
+        if not val:
+            continue
+        m_cu = re.search(
+            r"COSTO\s+UNITARIO\s+DIRECTO\s+POR\s*[:\-]?\s*([a-zA-Z0-9²³%/]+)",
+            val.strip(),
+            re.IGNORECASE,
+        )
+        if m_cu:
+            es_metadato = True
+            u_cu = m_cu.group(1).strip()
+            partida_actual["unidad"] = u_cu
+            partida_actual["unidad_norm"] = normalizar_unidad(u_cu)
+            for nxt in celdas_str[c_idx + 1 :]:
+                if nxt:
+                    num_cu = _a_float(nxt)
+                    if num_cu is not None:
+                        partida_actual["costo_unitario"] = num_cu
+                    break
+            break
 
     if "RENDIMIENTO" in texto_norm or re.search(r"\bREND\.?\b", texto_norm):
         es_metadato = True
@@ -748,7 +851,6 @@ def _extraer_rendimiento_y_unidad(celdas_str: list[str], partida_actual: dict[st
             v_norm = normalizar_texto(val)
             if "RENDIMIENTO" in v_norm or re.search(r"\bREND\.?\b", v_norm):
                 candidato = " ".join(c for c in celdas_str[c_idx:] if c)
-                # Extraer unidad/DIA primero
                 m_u = re.search(r"([a-zA-Z0-9²³]+)\s*/\s*D[IÍ]A", candidato, re.IGNORECASE)
                 if m_u:
                     u_raw = m_u.group(1).strip()
@@ -757,7 +859,6 @@ def _extraer_rendimiento_y_unidad(celdas_str: list[str], partida_actual: dict[st
                         partida_actual["unidad"] = u_raw
                         partida_actual["unidad_norm"] = normalizar_unidad(u_raw)
 
-                # Eliminar expresiones de unidad tipo "m2/DIA" antes de buscar el número de rendimiento
                 sin_unidad_dia = re.sub(
                     r"[a-zA-Z0-9²³]+\s*/\s*D[IÍ]A", " ", candidato, flags=re.IGNORECASE
                 )
@@ -766,10 +867,10 @@ def _extraer_rendimiento_y_unidad(celdas_str: list[str], partida_actual: dict[st
                     partida_actual["rendimiento"] = _a_float(m_r.group(1))
                 break
 
-    if re.search(r"\b(UNIDAD|UND\.?|U\.M\.?)\b", texto_norm) and "DESCRIPCION" not in texto_norm:
+    if re.search(r"\b(?:UNIDAD|UND\.?\s*[:\-]|U\.M\.?\s*[:\-])\b", texto_norm) and "DESCRIP" not in texto_norm:
         for c_idx, val in enumerate(celdas_str):
             v_norm = normalizar_texto(val)
-            if re.match(r"^(?:UNIDAD|UND\.?|U\.M\.?)(?:\s*[:\-]|$)", v_norm):
+            if re.match(r"^(?:UNIDAD(?:\s*[:\-]|$)|UND\.?\s*[:\-]|U\.M\.?\s*[:\-])", v_norm):
                 es_metadato = True
                 resto_u = re.sub(
                     r"^(?:UNIDAD|UND\.?|U\.M\.?)\s*[:\-]?\s*", "", val, flags=re.IGNORECASE
@@ -793,7 +894,6 @@ def _detectar_seccion_tipo(celdas_str: list[str]) -> str:
         t = _limpiar_token_header(val)
         if t in _SECCIONES_TIPO:
             return normalizar_tipo_recurso(t)
-        # También detectar "01 MANO DE OBRA" o "MANO DE OBRA :"
         t_sin_num = re.sub(r"^\d+[\.\-\s]+", "", t).strip()
         if t_sin_num in _SECCIONES_TIPO:
             return normalizar_tipo_recurso(t_sin_num)
@@ -813,17 +913,17 @@ def _inferir_tipo_por_recurso(nombre_norm: str, unidad_norm: str) -> str:
 
 def _leer_formato_s10(
     hojas: dict[str, list[list[Any]]], config: dict[str, Any]
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     """
     Extrae partidas y recursos de hojas Excel en formato reporte S10 / Llamkasun Perú.
-    Soporta celdas combinadas, filas vacías, encabezados repetidos o únicos y bloques sin
-    fila explícita de cierre.
+    Retorna (partidas_validas, descartes_partidas).
     """
     ign_t = config.get("IGNORAR_TILDES", True)
     ign_m = config.get("IGNORAR_MAYUSCULAS", True)
     ign_e = config.get("IGNORAR_ESPACIOS", True)
 
-    partidas: list[dict[str, Any]] = []
+    partidas_brutas: list[dict[str, Any]] = []
+    descartes: list[str] = []
 
     for nombre_hoja, matriz in hojas.items():
         partida_actual: dict[str, Any] | None = None
@@ -837,18 +937,16 @@ def _leer_formato_s10(
 
             texto_norm = normalizar_texto(" ".join(c for c in celdas_str if c))
 
-            # Detectar encabezado de tabla de recursos
             nuevas_cols = _detectar_columnas_tabla(celdas_str)
             if nuevas_cols is not None:
                 cols_tabla = nuevas_cols
                 continue
 
-            # Detectar inicio de nueva Partida
             inicio = _detectar_inicio_partida(celdas_str, cols_tabla)
             if inicio is not None:
                 cod, nom = inicio
                 if partida_actual is not None:
-                    partidas.append(partida_actual)
+                    partidas_brutas.append(partida_actual)
                 partida_actual = {
                     "codigo": cod,
                     "nombre": nom,
@@ -867,7 +965,9 @@ def _leer_formato_s10(
             if partida_actual is None:
                 continue
 
-            # Detectar cierre de bloque de partida
+            if _extraer_rendimiento_y_unidad(celdas_str, partida_actual):
+                continue
+
             if any(
                 k in texto_norm
                 for k in ("COSTO UNITARIO DIRECTO", "COSTO DIRECTO", "TOTAL COSTO UNITARIO")
@@ -875,14 +975,8 @@ def _leer_formato_s10(
                 tipo_actual = ""
                 continue
 
-            # Detectar metadatos de Rendimiento y Unidad
-            if _extraer_rendimiento_y_unidad(celdas_str, partida_actual):
-                continue
-
-            # Detectar sección de tipo de recurso
             sec = _detectar_seccion_tipo(celdas_str)
             if sec:
-                # Verificar que no sea un recurso normal llamado igual, sino un encabezado de sección
                 idx_cant = cols_tabla.get("cantidad")
                 tiene_cant = (
                     idx_cant is not None
@@ -893,7 +987,6 @@ def _leer_formato_s10(
                     tipo_actual = sec
                     continue
 
-            # Extraer fila de recurso si ya conocemos las columnas (o inferirlas si hay datos claros)
             if cols_tabla and "nombre" in cols_tabla:
                 idx_nom = cols_tabla["nombre"]
                 nombre_r = celdas_str[idx_nom] if idx_nom < len(celdas_str) else ""
@@ -913,12 +1006,17 @@ def _leer_formato_s10(
                 )
                 cuad_r = (
                     _a_float(celdas_str[cols_tabla["cuadrilla"]])
-                    if "cuadrilla" in cols_tabla and cols_tabla["cuadrilla"] < len(celdas_str)
+                    if "cuadrilla" in col_map_val(cols_tabla, "cuadrilla", len(celdas_str))
                     else None
                 )
                 cant_r = (
                     _a_float(celdas_str[cols_tabla["cantidad"]])
                     if "cantidad" in cols_tabla and cols_tabla["cantidad"] < len(celdas_str)
+                    else None
+                )
+                parcial_r = (
+                    _a_float(celdas_str[cols_tabla["parcial"]])
+                    if "parcial" in cols_tabla and cols_tabla["parcial"] < len(celdas_str)
                     else None
                 )
                 tipo_r = (
@@ -942,14 +1040,102 @@ def _leer_formato_s10(
                         "unidad_norm": normalizar_unidad(u_r),
                         "cuadrilla": cuad_r,
                         "cantidad": cant_r,
+                        "parcial": parcial_r,
                         "fila_origen": r_idx + 1,
                     }
                 )
 
         if partida_actual is not None:
-            partidas.append(partida_actual)
+            partidas_brutas.append(partida_actual)
 
-    return [p for p in partidas if p["nombre"] and (p["recursos"] or p["rendimiento"] is not None)]
+    validas: list[dict[str, Any]] = []
+    for p in partidas_brutas:
+        if not p["nombre"]:
+            descartes.append(f"Hoja '{p['hoja_origen']}' fila {p['fila_origen']}: descartada por nombre vacío.")
+        elif not p["recursos"] and p["rendimiento"] is None:
+            descartes.append(
+                f"Hoja '{p['hoja_origen']}' fila {p['fila_origen']} ('{p['codigo']} {p['nombre']}'): "
+                "descartada porque no se extrajeron recursos ni rendimiento."
+            )
+        else:
+            validas.append(p)
+
+    return validas, descartes
+
+
+def col_map_val(cols_tabla: dict[str, int], key: str, row_len: int) -> list[str]:
+    return [key] if key in cols_tabla and cols_tabla[key] < row_len else []
+
+
+def _construir_diagnostico_hojas(
+    hojas: dict[str, list[list[Any]]], metadatos: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """
+    Construye un diagnóstico detallado de cada hoja examinada: primeras 50 filas con
+    coordenadas, celdas combinadas, filas/columnas ocultas, fórmulas y posibles encabezados.
+    """
+    diagnostico: list[dict[str, Any]] = []
+
+    for nombre_h, matriz in hojas.items():
+        meta = metadatos.get(nombre_h, {})
+        filas_50: list[str] = []
+        coords_codigos: list[str] = []
+        coords_rendimiento: list[str] = []
+        coords_unidad: list[str] = []
+        posibles_headers: list[str] = []
+
+        filas_con_datos = 0
+        for r_idx, row in enumerate(matriz, start=1):
+            celdas_coord: list[str] = []
+            celdas_str: list[str] = []
+            for c_idx, val in enumerate(row, start=1):
+                s = str(val).strip() if val is not None else ""
+                celdas_str.append(s)
+                if s:
+                    coord = f"{get_column_letter(c_idx)}{r_idx}"
+                    celdas_coord.append(f"[{coord}] {s}")
+
+                    if _PATRON_CODIGO_PARTIDA.match(s) or _PATRON_PARTIDA_INLINE.match(s):
+                        if len(coords_codigos) < 25:
+                            coords_codigos.append(f"{coord}: {s[:60]}")
+
+                    s_norm = normalizar_texto(s)
+                    if "RENDIMIENTO" in s_norm or "/DIA" in s_norm:
+                        if len(coords_rendimiento) < 20:
+                            coords_rendimiento.append(f"{coord}: {s[:60]}")
+                    if re.match(r"^(?:UNIDAD|UND\.?|U\.M\.?)(?:\s*[:\-]|$)", s_norm):
+                        if len(coords_unidad) < 20:
+                            coords_unidad.append(f"{coord}: {s[:40]}")
+
+            if celdas_coord:
+                filas_con_datos += 1
+                if r_idx <= 50:
+                    oculta_tag = " (OCULTA)" if r_idx in meta.get("filas_ocultas", []) else ""
+                    filas_50.append(f"Fila {r_idx}{oculta_tag}: " + " | ".join(celdas_coord[:10]))
+
+                if _detectar_columnas_tabla(celdas_str) is not None and len(posibles_headers) < 10:
+                    posibles_headers.append(f"Fila {r_idx}: " + " | ".join(c for c in celdas_str if c))
+
+        diagnostico.append(
+            {
+                "hoja": nombre_h,
+                "filas_totales": meta.get("filas_totales", len(matriz)),
+                "columnas_totales": meta.get("columnas_totales", 0),
+                "filas_con_datos": filas_con_datos,
+                "celdas_combinadas": len(meta.get("celdas_combinadas", [])),
+                "detalle_combinadas": meta.get("celdas_combinadas", [])[:30],
+                "filas_ocultas": meta.get("filas_ocultas", []),
+                "columnas_ocultas": meta.get("columnas_ocultas", []),
+                "formulas_muestra": meta.get("formulas_muestra", []),
+                "coords_codigos": coords_codigos,
+                "coords_unidad": coords_unidad,
+                "coords_rendimiento": coords_rendimiento,
+                "posibles_headers_recursos": posibles_headers,
+                "primeras_50_filas": filas_50,
+            }
+        )
+
+    return diagnostico
 
 
 def construir_vista_previa(partidas: list[dict[str, Any]], max_partidas: int = 5) -> list[dict[str, Any]]:
@@ -964,13 +1150,13 @@ def construir_vista_previa(partidas: list[dict[str, Any]], max_partidas: int = 5
             filas.append(
                 {
                     "Hoja": p.get("hoja_origen", ""),
-                    "Código Partida": p.get("codigo", ""),
-                    "Nombre Partida": p.get("nombre", ""),
+                    "Código de partida": p.get("codigo", ""),
+                    "Descripción": p.get("nombre", ""),
                     "Unidad": p.get("unidad", ""),
                     "Rendimiento": p.get("rendimiento"),
-                    "Tipo Recurso": "-",
-                    "Nombre Recurso": "(Sin recursos extraídos)",
-                    "Unidad Recurso": "-",
+                    "Tipo de recurso": "-",
+                    "Nombre del recurso": "(Sin recursos extraídos)",
+                    "Unidad del recurso": "-",
                     "Cuadrilla": None,
                     "Cantidad": None,
                 }
@@ -980,18 +1166,28 @@ def construir_vista_previa(partidas: list[dict[str, Any]], max_partidas: int = 5
             filas.append(
                 {
                     "Hoja": p.get("hoja_origen", ""),
-                    "Código Partida": p.get("codigo", ""),
-                    "Nombre Partida": p.get("nombre", ""),
+                    "Código de partida": p.get("codigo", ""),
+                    "Descripción": p.get("nombre", ""),
                     "Unidad": p.get("unidad", ""),
                     "Rendimiento": p.get("rendimiento"),
-                    "Tipo Recurso": r.get("tipo", ""),
-                    "Nombre Recurso": r.get("nombre", ""),
-                    "Unidad Recurso": r.get("unidad", ""),
+                    "Tipo de recurso": r.get("tipo", ""),
+                    "Nombre del recurso": r.get("nombre", ""),
+                    "Unidad del recurso": r.get("unidad", ""),
                     "Cuadrilla": r.get("cuadrilla"),
                     "Cantidad": r.get("cantidad"),
                 }
             )
     return filas
+
+
+def _es_reporte_verificacion(hojas: dict[str, list[list[Any]]]) -> bool:
+    """Detecta si el archivo Excel corresponde a un reporte de verificación generado por el sistema."""
+    nombres = {normalizar_texto(h) for h in hojas.keys()}
+    if {"RESUMEN", "COMPARACION_VISUAL", "DIFERENCIAS"}.issubset(nombres):
+        return True
+    if {"RESUMEN_EJECUTIVO", "RESULTADO_PARTIDAS", "OBSERVACIONES_DETALLADAS"}.issubset(nombres):
+        return True
+    return False
 
 
 def leer_acu_proponente(
@@ -1001,52 +1197,68 @@ def leer_acu_proponente(
 ) -> dict[str, Any]:
     """
     Lee el Excel de ACU del Organismo Proponente e identifica todas sus partidas y recursos.
-    Soporta formato estructurado/tabular y formato reporte S10/Llamkasun Perú.
-    Incluye vista previa y diagnóstico detallado por hoja.
+    Distingue entre:
+    - ACU_ORIGINAL: archivo original de ACU del proyecto
+    - REPORTE_VERIFICACION: reporte de salida generado por el sistema
+    - NO_RECONOCIDO: archivo Excel sin estructura ACU reconocible
     """
     cfg = config or {
         "IGNORAR_TILDES": True,
         "IGNORAR_MAYUSCULAS": True,
         "IGNORAR_ESPACIOS": True,
     }
-    hojas, combinadas = _leer_hojas_como_matrices(archivo, nombre_archivo=nombre_archivo)
+    hojas, metadatos = _leer_hojas_y_metadatos(archivo, nombre_archivo=nombre_archivo)
+    diagnostico_hojas = _construir_diagnostico_hojas(hojas, metadatos)
 
-    diagnostico_hojas: list[dict[str, Any]] = []
-    for nombre_h, matriz in hojas.items():
-        no_vacias = [
-            [str(c).strip() for c in fila if c is not None and str(c).strip() != ""]
-            for fila in matriz
-            if any(c is not None and str(c).strip() != "" for c in fila)
-        ]
-        diagnostico_hojas.append(
-            {
-                "hoja": nombre_h,
-                "filas_totales": len(matriz),
-                "filas_con_datos": len(no_vacias),
-                "celdas_combinadas": combinadas.get(nombre_h, 0),
-                "muestra_filas": [" | ".join(f[:8]) for f in no_vacias[:8]],
-            }
-        )
+    patrones_buscados = [
+        "1. Formato estructurado (hojas PARTIDAS + DETALLE_ACU).",
+        "2. Tabla plana con columnas de Partida, Recurso/Insumo y Cantidad/Aporte.",
+        "3. Bloques ACU S10/Llamkasun: código jerárquico (01.01, 01.01.02, OE.1.1) o etiqueta 'Partida'/'Item' + Unidad/Rendimiento + tabla de recursos (Descripción/Recurso/Insumo + Unidad/Cantidad).",
+    ]
+
+    if _es_reporte_verificacion(hojas):
+        return {
+            "tipo_archivo": "REPORTE_VERIFICACION",
+            "partidas": [],
+            "formato_detectado": "REPORTE_VERIFICACION",
+            "hojas_leidas": list(hojas.keys()),
+            "diagnostico_hojas": diagnostico_hojas,
+            "patrones_buscados": patrones_buscados,
+            "descartes_partidas": [],
+            "vista_previa": [],
+            "advertencias": [
+                "El archivo cargado corresponde a un reporte de verificación y no a un archivo original de ACU. "
+                "Seleccione el Excel presentado por el Organismo Proponente."
+            ],
+        }
 
     partidas = _intentar_leer_formato_estructurado(hojas, cfg)
     formato = "ESTRUCTURADO_TABULAR"
+    descartes: list[str] = []
+
     if not partidas:
-        partidas = _leer_formato_s10(hojas, cfg)
+        partidas, descartes = _leer_formato_s10(hojas, cfg)
         formato = "REPORTE_S10_ACU"
 
     advertencias: list[str] = []
     if not partidas:
-        hojas_str = ", ".join(f"'{d['hoja']}' ({d['filas_con_datos']} filas con datos)" for d in diagnostico_hojas)
+        hojas_str = ", ".join(
+            f"'{d['hoja']}' ({d['filas_totales']}x{d['columnas_totales']}, {d['filas_con_datos']} con datos)"
+            for d in diagnostico_hojas
+        )
         advertencias.append(
-            f"No se pudieron identificar partidas ACU en ninguna de las hojas examinadas ({hojas_str}). "
-            "Revise el diagnóstico de lectura para verificar la estructura de encabezados y códigos."
+            f"No se pudieron identificar partidas ACU en las hojas examinadas: {hojas_str}."
         )
 
     return {
+        "tipo_archivo": "ACU_ORIGINAL" if partidas else "NO_RECONOCIDO",
         "partidas": partidas,
         "formato_detectado": formato if partidas else "NO_RECONOCIDO",
         "hojas_leidas": list(hojas.keys()),
         "diagnostico_hojas": diagnostico_hojas,
+        "patrones_buscados": patrones_buscados,
+        "descartes_partidas": descartes,
         "vista_previa": construir_vista_previa(partidas, max_partidas=5),
         "advertencias": advertencias,
     }
+
