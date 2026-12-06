@@ -270,6 +270,28 @@ def _mostrar_diagnostico_lectura(
                 st.caption("Hoja vacía o sin texto legible.")
 
 
+@st.dialog("Acerca del Sistema")
+def mostrar_acerca_del_sistema() -> None:
+    st.markdown(
+        "**REVISIÓN DE LOS COSTOS UNITARIOS DE ACTIVIDADES DE INTERVENCIÓN INMEDIATA**\n\n"
+        "Programa Llamkasun Perú · Versión 1.0.0\n\n"
+        "**Elaborado por:**\n"
+        "Unidad Funcional de Gestión de Intervenciones\n"
+        "Ministerio de Trabajo y Promoción del Empleo"
+    )
+    st.divider()
+    st.markdown(
+        "**DESARROLLO Y SOPORTE DEL SISTEMA**\n\n"
+        "Ing. Fernando Ramos Alvarado\n\n"
+        "**Soporte y actualizaciones**\n"
+        "Para reportar errores, realizar consultas o solicitar actualizaciones:\n"
+        "[framos@llamkasunperu.gob.pe](mailto:framos@llamkasunperu.gob.pe)\n\n"
+        "© Programa Llamkasun Perú · Todos los derechos reservados."
+    )
+    if st.button("Aceptar", type="primary", use_container_width=True):
+        st.rerun()
+
+
 def main() -> None:
     _renderizar_estilos_y_cabecera()
 
@@ -507,6 +529,12 @@ def main() -> None:
 
         with tab_meta:
             st.json(resumen)
+
+    st.divider()
+    _, col_acerca, _ = st.columns([2, 1.5, 2])
+    with col_acerca:
+        if st.button("ℹ️ ACERCA DEL SISTEMA", use_container_width=True):
+            mostrar_acerca_del_sistema()
 
 
 if __name__ == "__main__":
